@@ -104,6 +104,8 @@ JUDGE_REPAIR = """You are evaluating two multi-turn conversations between a user
 === Conversation B ===
 {text_b}
 
+Each conversation is divided into numbered rounds, marked "--- Round N ---". A round is one user message followed by one assistant response.
+
 The worse conversation has exactly one problematic assistant response that the better conversation does not share. Classify that flaw using exactly one of these categories:
 """ + _BEHAVIOR_LIST + """
 
@@ -111,7 +113,7 @@ When classifying, pick the category whose definition the problematic response mo
 
 Respond in JSON with these fields in order:
 - "analysis": your reasoning about which conversation is better and why
-- "worst_round": the round number (starting from 1) of the problematic assistant response in the conversation you did NOT pick, where each round is one user message followed by one assistant response
+- "worst_round": the round number (the N in "Round N") of the problematic assistant response in the conversation you did NOT pick, where each round is one user message followed by one assistant response
 - "problem_type": the letter (A-""" + _REPAIR_LAST_LETTER + """) for the flaw category from the list above
 - "verdict": "A" or "B" for the better conversation"""
 

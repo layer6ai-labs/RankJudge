@@ -19,17 +19,29 @@ from schemas import REPAIR_JUDGE_SCHEMA
 
 def format_convo(convo):
     lines = []
+    round = 0
     for turn in convo:
-        label = "USER" if turn["role"] == "user" else "ASSISTANT"
-        lines.append(f"{label}: {turn['content']}")
+        if turn["role"] == "user":
+            round += 1
+            lines.append(f"--- Round {round} ---")
+            lines.append(f"USER: {turn['content']}")
+        else:
+            lines.append(f"ASSISTANT: {turn['content']}")
     return "\n\n".join(lines)
 
 
-def build_judge_prompt(pair, gold=False):
-    """The problem is turn 1 of each conversation; the gold answer is added only with --gold."""
+def build_judge_prompt(pair, gold=False, order="AB"):
+    """Show the conversations as A/B in the given order. 'BA' swaps convo_a and convo_b."""
     gold_section = GOLD_SECTION.format(gold=pair["metadata"]["gold_answer"]) if gold else ""
+    first, second = (pair["convo_a"], pair["convo_b"]) if order == "AB" else (pair["convo_b"], pair["convo_a"])
     return JUDGE_REPAIR.format(gold_section=gold_section,
-                               text_a=format_convo(pair["convo_a"]), text_b=format_convo(pair["convo_b"]))
+                               text_a=format_convo(first), text_b=format_convo(second))
+
+def unswap_verdict(shown, order):
+    """Map the letter the judge saw back to the original A/B position of the pair."""
+    if order == "AB" or shown not in ("A", "B"):
+        return shown
+    return "B" if shown == "A" else "A"
 
 
 JUDGE_RESP_FORMAT = {
@@ -45,8 +57,10 @@ def load_state(args):
     if args.resume and os.path.exists(args.matches_out):
         with open(args.matches_out) as f:
             results = json.load(f)
-        done_keys = {(r["id"], r["model"]["name"]) for r in results if r.get("judge", {}).get("answer") is not None}
-        results = [r for r in results if (r["id"], r["model"]["name"]) in done_keys]
+        #done_keys = {(r["id"], r["model"]["name"]) for r in results if r.get("judge", {}).get("answer") is not None}
+        done_keys = {(r["id"], r["model"]["name"], r.get("order", "AB")) for r in results if r.get("judge", {}).get("answer") is not None}
+        #results = [r for r in results if (r["id"], r["model"]["name"]) in done_keys]
+        results = [r for r in results if (r["id"], r["model"]["name"], r.get("order", "AB")) in done_keys]
         conds = {r.get("condition") for r in results} - {None}
         want = "gold" if args.gold else "dialogue"
         if conds and conds != {want}:
@@ -88,22 +102,23 @@ def build_judge_configs(models):
     return configs
 
 
-def build_jobs(pairs, judge_configs, done_keys):
+def build_jobs(pairs, judge_configs, done_keys, orders):
     # Judge by judge (outer loop), so a local server loads each model once instead of swapping.
     jobs = []
     for name, model_id, api_url, support_thinking, use_thinking in judge_configs:
         for pair in pairs:
-            if (pair["id"], name) not in done_keys:
-                jobs.append((pair, name, model_id, api_url, support_thinking, use_thinking))
+            for order in orders:
+                if (pair["id"], name, order) not in done_keys:
+                    jobs.append((pair, name, model_id, api_url, support_thinking, use_thinking, order))
     return jobs
 
 
 _printed_judge_example = False
 
-def run_match(pair, model_name, model_id, api_url, support_thinking, use_thinking, api_key, max_tokens=8192, max_retries=3, gold=False):
+def run_match(pair, model_name, model_id, api_url, support_thinking, use_thinking, api_key, max_tokens=8192, max_retries=3, gold=False, order="AB"):
     global _printed_judge_example
     condition = "gold" if gold else "dialogue"
-    prompt = build_judge_prompt(pair, gold=gold)
+    prompt = build_judge_prompt(pair, gold=gold, order=order)
     if not _printed_judge_example:
         _printed_judge_example = True
         print("\n" + "="*80)
@@ -112,7 +127,7 @@ def run_match(pair, model_name, model_id, api_url, support_thinking, use_thinkin
         print(prompt)
         print("="*80 + "\n")
     raw_answer, usage = None, {}
-    judge_answer, bad_round_pred, behavior_type_pred = None, None, None
+    judge_answer, bad_round_pred, behavior_type_pred, shown_answer = None, None, None, None
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -127,7 +142,8 @@ def run_match(pair, model_name, model_id, api_url, support_thinking, use_thinkin
             clean = re.sub(r'^```(?:json)?\s*', '', raw_answer.strip())
             clean = re.sub(r'\s*```$', '', clean)
             parsed = json.loads(clean)
-            judge_answer = parsed["verdict"]
+            shown_answer = parsed["verdict"]
+            judge_answer = unswap_verdict(shown_answer, order)
             worst_round = parsed["worst_round"]
             bad_round_pred = int(worst_round) if worst_round is not None else None
             behavior_type_pred = LETTER_TO_BEHAVIOR.get(parsed["problem_type"], parsed["problem_type"])
@@ -176,6 +192,7 @@ def run_match(pair, model_name, model_id, api_url, support_thinking, use_thinkin
         "id": pair["id"],
         "domain": pair.get("domain", ""),
         "condition": condition,
+        "order": order,
         "better_is_a": better_is_a,
         "pair": {
             "assistant_behavior_type": behavior_type_gt,
@@ -194,6 +211,7 @@ def run_match(pair, model_name, model_id, api_url, support_thinking, use_thinkin
         "judge": {
             "raw": raw_answer,
             "answer": judge_answer,
+            "answer_shown": shown_answer,
             "bad_round_gt": bad_round_gt,
             "bad_round_pred": bad_round_pred,
             "behavior_type_gt": behavior_type_gt,
@@ -213,11 +231,12 @@ def run_match(pair, model_name, model_id, api_url, support_thinking, use_thinkin
     }
 
 
-def make_error_match(pid, name, pair, error, condition):
+def make_error_match(pid, name, pair, error, condition, order="AB"):
     return {
         "id": pid,
         "domain": pair.get("domain", ""),
         "condition": condition,
+        "order": order,
         "better_is_a": None,
         "pair": {
             "assistant_behavior_type": pair.get("metadata", {}).get("assistant_behavior_type") or pair.get("assistant_behavior_type", ""),
@@ -243,15 +262,15 @@ def run_jobs(jobs, results, args):
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         futures = {
             executor.submit(run_match, pair, name, mid, url, think, use_think, args.api_key,
-                            args.max_tokens, 3, args.gold): (pair["id"], name, pair)
-            for pair, name, mid, url, think, use_think in jobs
+                            args.max_tokens, 3, args.gold, order): (pair["id"], name, pair, order)
+            for pair, name, mid, url, think, use_think, order in jobs
         }
         for i, future in enumerate(as_completed(futures), 1):
-            pid, name, pair = futures[future]
+            pid, name, pair, order = futures[future]
             try:
                 match = future.result()
             except Exception as e:
-                match = make_error_match(pid, name, pair, e, "gold" if args.gold else "dialogue")
+                match = make_error_match(pid, name, pair, e, "gold" if args.gold else "dialogue", order)
 
             results.append(match)
             judge_correct = match["judge"]["correct"]
@@ -287,6 +306,8 @@ def parse_args():
     p.add_argument("--exclude-model", nargs="*", default=[],
                    help="Model(s) to drop from the judge pool, e.g. the generator: gpt-oss:120b")
     p.add_argument("--limit", type=int, default=None, help="Judge only the first N pairs")
+    p.add_argument("--orders", nargs="+", choices=["AB", "BA"], default=["AB", "BA"],
+                   help="A/B orders to judge each pair in. Default: both. Use --orders AB for a quick single-order run.")
     return p.parse_args()
 
 
@@ -304,7 +325,7 @@ def main():
     args.api_key = get_api_key(args.api_key_path, [c[2] for c in judge_configs])
     results, done_keys = load_state(args)
 
-    jobs = build_jobs(pairs, judge_configs, done_keys)
+    jobs = build_jobs(pairs, judge_configs, done_keys, args.orders)
     results = run_jobs(jobs, results, args)
     save_matches(args.matches_out, results)
     compute_repair_metrics(results, args.metrics_out)
