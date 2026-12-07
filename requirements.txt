@@ -1,4 +1,4 @@
-numpy
-requests
-datasets
-streamlit
+numpy==2.5.5
+requests==2.34.2
+datasets==5.2.0
+streamlit==1.67.0

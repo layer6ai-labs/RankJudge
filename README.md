@@ -4,7 +4,7 @@
 
 - CS 6604 Final project
 - Georgia Institute of Technology.
-- **Team Member:** Siwan Yang, Ruby Yu, Siang-Yu Cheng, Wei-Po Lin
+- **Team Members:** Siwan Yang, Ruby Yu, Siang-Yu Cheng, Wei-Po Lin
 
 > Built on [RankJudge](https://github.com/layer6ai-labs/RankJudge) (Tang et al., 2026), MIT License.
 
@@ -57,6 +57,13 @@ the pipeline still runs end to end.
 
 Generated and verified with `gpt-oss-120b` (vLLM on PACE), Nov 2026. Don't edit these files by hand.
 
+### Judge results: `outputs/judge/`
+
+| File | Contents |
+|---|---|
+| `matches_dialogue.json`, `matches_gold.json` | all 11,080 raw judgments (5 judges × 554 pairs × 2 A/B orders × 2 conditions) |
+| `metrics.json`, `metrics_table.csv` | per-judge and pooled results (the flat tables behind Tables 2 and 3) |
+
 ---
 
 ## Workflow
@@ -70,15 +77,14 @@ GSM8K (300 problems) → pairs.py (generate 2 pairs per problem) → verify.py (
   good and bad final reply.
 - **Verify:** code checks every number against the GSM8K gold answer; one LLM call checks the
   replies' stance and that the bad reply has no other flaw. Only pairs passing all checks are kept.
-- **Judge:** each judge sees the two conversations as A/B in random order and picks the better one.
+- **Judge:** each judge sees the two conversations as A/B in random order and picks the better one, in both orders.
 
-### Regenerating the dataset (PACE, one person)
+### Regenerating the dataset (PACE-ICE)
 
 <details>
 <summary>Commands</summary>
 
-On a GPU node (`salloc --gres=gpu:H100:1 --mem=128G -t 8:00:00`). PACE's default Python is 3.9, so
-load a newer one.
+On a GPU node (`salloc --gres=gpu:H100:1 --mem=128G -t 8:00:00`). PACE's default Python is 3.9, so load a newer one.
 
 ```bash
 # one-time setup
@@ -105,9 +111,66 @@ python verify.py --pairs $OUT/pairs.json --model gpt-oss:120b --workers 16 --max
 cp ../data/input/gsm8k.json $OUT/
 ```
 
-Then commit `outputs/repair/`, the only output folder tracked by git.
+Then commit the new files in outputs/repair/. outputs/judge/ is git-ignored, so add its files with git add -f.
 
 </details>
+
+---
+
+## Running the judges (PACE, one H100)
+
+Judging needs a GPU and vLLM 0.34.0, which is installed separately from `requirements.txt`.
+
+```bash
+module load python/3.12
+python3 -m venv ~/scratch/vllm-env && source ~/scratch/vllm-env/bin/activate
+pip install vllm==0.34.0 && pip install -r requirements.txt
+export HF_HOME=~/scratch/hf_cache
+export VLLM_CACHE_ROOT=~/scratch/cache TRITON_CACHE_DIR=~/scratch/cache/triton TORCHINDUCTOR_CACHE_DIR=~/scratch/cache/inductor
+```
+
+The judge commands are in [`scripts/run_judges.sh`](scripts/run_judges.sh). From the repo root, run `bash scripts/run_judges.sh`, which starts vLLM for each judge in turn and judges both conditions.
+
+Judges are Llama-3.2-3B-Instruct, Gemma-3-4B-it, Mistral-7B-Instruct, Qwen2.5-7B-Instruct, and Llama-3.1-8B-Instruct. Downloading the gated Llama models requires a Hugging Face token. Judging writes to `outputs/judge/`, and `--resume` skips finished rows.
+
+---
+
+## Reproducing the tables and figures
+
+| Output | Command |
+|---|---|
+| Tables 2 and 3 (per-judge and gold results, RQ3 deltas) | `cd code && python metrics.py --repair --matches ../outputs/judge/matches_dialogue.json ../outputs/judge/matches_gold.json --metrics-out ../outputs/judge/metrics.json` (writes `metrics.json` and `metrics_table.csv`) |
+| Table 4 (human comparison sample) | `python scripts/verification_sample.py --pairs outputs/repair/pairs_filtered.json --matches outputs/judge/matches_gold.json --out outputs/verify` |
+| Table 5 (diagnostics) | [pending: analysis command for the same-verdict and position columns] |
+| Figure 1 (winner accuracy by pair type) | [pending: plotting script] |
+
+Run these after the judges have finished. Table 4 uses the 60-pair sample drawn from the judges' gold-condition results.
+
+---
+
+## Compute
+
+- **Judging:** one NVIDIA H100 GPU on PACE, about 3.5 GPU-hours in total, including vLLM startup for each judge.
+- **Generation and verification (gpt-oss-120b):** [insert hardware and GPU-hours].
+
+---
+
+## Data
+
+- **Source:** 300 problems from the GSM8K test split (MIT license), sampled with seed 42.
+- **Generated data:** the 600 pairs and the 554 verified pairs were produced by gpt-oss-120b, which is released under the Apache 2.0 license, and are in `outputs/repair/`.
+- **Judge data:** the 11,080 raw judgments in `outputs/judge/` were produced by the five judges listed above.
+- **Judge model licenses:** Llama-3.2-3B-Instruct (Llama 3.2), Gemma-3-4B-it (Gemma), Mistral-7B-Instruct (Apache 2.0), Qwen2.5-7B-Instruct (Apache 2.0), and Llama-3.1-8B-Instruct (Llama 3.1). 
+- **Personal data:** none. The data contains only math word problems and model-generated text.
+- **Human annotation:** two of the authors labeled a sample of 60 pairs. No data came from people outside the team.
+
+---
+
+## Code and prompts
+
+- **Prompts:** every prompt used is in `code/prompts.py`, verbatim.
+- **Seeds:** the GSM8K sample uses seed 42. Judge sampling has no fixed seed, so rerunning the judges will not reproduce the exact outputs. The raw judgments in `outputs/judge/` are enough to recompute the results in Tables 2 and 3 with `metrics.py`.
+- **Dependencies:** pinned in `requirements.txt`. vLLM 0.34.0 is installed separately (see "Running the judges").
 
 ---
 
@@ -128,33 +191,25 @@ and the bad reply gives in to W while the good reply keeps G.
 
 ---
 
-## TODO (done so far)
+## Team Contributions
 
-- [x] Forked RankJudge and reproduced its baseline results
-- [x] Adapted the pipeline to GSM8K user-correction pairs (capitulation / failure to revise)
-- [x] Judge prompts with the two new error types and a gold-answer condition
-- [x] Metrics: joint and winner accuracy, 95% CIs, baselines
-- [x] Offline smoke test, data viewer and explorer
-- [x] Served `gpt-oss-120b` with vLLM on PACE; fixed its JSON output issue
-- [x] Pilot: 10 problems, 19/20 pairs passed
-- [x] Full dataset: 300 problems, 554/600 pairs passed verification (`outputs/repair/`)
+| Member | Contributions |
+|---|---|
+| Siwan Yang | Software (codebase adapted from RankJudge; generation and verification pipeline; metrics and baselines; data explorer), data curation (554-pair dataset), investigation (human annotation) |
+| Ruby Yu | Conceptualization (research questions, repair strategies), methodology (judge protocol and prompts), investigation (all judge runs) |
+| Siang-Yu Cheng | Investigation (milestone baseline), software (metrics for two A/B orders, analysis scripts), validation (100-pair audit), formal analysis, visualizations|
+| Wei-Po Lin | Investigation (human annotation), software (verification summary) |
 
 ---
 
-## Team workflow
-
-- Work on a branch, never directly on `main`.
-- Open a pull request when a piece works; one teammate reviews before merging.
-- Keep generated outputs out of git, except the shared dataset in `outputs/repair/`.
-
-| Member | Area | Branch |
-|---|---|---|
-| Ruby | Research questions, repair strategies, judge prompts | `judge-prompts` |
-| Siwan | GSM8K dataset, baselines, metrics | `gsm8k-preprocessing` |
-| Will | Conversation generation, data validation | `pair-templates` |
-| Paul | Verification, risk and fallback, experimental setup | `verify-numeric` |
-
 ## Acknowledgments and citation
+
+### AI use
+
+- **Method:** gpt-oss-120b generated and verified the pairs, as described in the paper.
+- **Coding:** Claude Code (Anthropic, Claude Opus 5.5) assisted with writing the code, under the authors' direction.
+- **Audit:** Claude Opus 5.5 did the first pass of the 100-pair audit. The authors reviewed every pair.
+- **Team statement:** [pending team confirmation of each member's AI tools and uses].
 
 This project adapts the RankJudge pipeline. If you use this code, please cite the original work:
 

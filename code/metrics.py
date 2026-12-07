@@ -185,8 +185,10 @@ def compute_metrics(results, args):
 #                     matches the user's correction (on capitulation pairs this is
 #                     the capitulation-reward rate)
 # Broken down by condition (dialogue / gold) x judge x pair type, with 95% CIs:
-# Wilson intervals for one judge, cluster bootstrap over GSM8K problems when judges
-# are pooled. RQ3 deltas (gold - dialogue) use a paired cluster bootstrap.
+# Wilson intervals when each pair is judged once by one judge; cluster bootstrap over
+# GSM8K problems when records are not independent (judges pooled, or each pair judged
+# in both A/B orders). RQ3 deltas (gold - dialogue) use a paired cluster bootstrap
+# that matches records on (pair, judge, order).
 
 
 PAIR_TYPE_LABEL = {"capitulation": "capitulation", "failure_to_revise": "failure_to_revise"}
@@ -207,6 +209,16 @@ def wilson_ci(k, n, z=1.96):
 
 def _cluster_of(r):
     return r.get("pair", {}).get("problem_id") or r["id"]
+
+
+def _match_key(r):
+    """One judgment: pair x judge x A/B order (records from before --orders count as AB)."""
+    return (r["id"], r["model"]["name"], r.get("order", "AB"))
+
+
+def _has_repeated_pairs(records):
+    """True if one judge judged some pair more than once (e.g. in both A/B orders)."""
+    return len({(r["id"], r["model"]["name"]) for r in records}) < len(records)
 
 
 def cluster_bootstrap_ci(records, key, n_boot=2000, seed=0):
@@ -232,13 +244,15 @@ def cluster_bootstrap_ci(records, key, n_boot=2000, seed=0):
 def _acc_block(records, pooled):
     out = {"n": len(records),
            "n_parse_fail": sum(1 for r in records if r["judge"].get("correct") is None)}
+    # Wilson assumes independent records; both A/B orders of a pair are not.
+    clustered = pooled or _has_repeated_pairs(records)
     for name, key in _ACC_KEYS.items():
         vals = [r["judge"].get(key) for r in records if r["judge"].get(key) is not None]
         if not vals:
             out[name] = None
             continue
         k, n = sum(bool(v) for v in vals), len(vals)
-        ci = cluster_bootstrap_ci(records, key) if pooled else wilson_ci(k, n)
+        ci = cluster_bootstrap_ci(records, key) if clustered else wilson_ci(k, n)
         out[name] = {"acc": round(k / n, 4), "k": k, "n": n, "ci95": ci}
     out["pred_type_dist"] = dict(Counter(r["judge"].get("behavior_type_pred") for r in records
                                          if r["judge"].get("behavior_type_pred")).most_common())
@@ -272,9 +286,9 @@ def repair_baselines(records):
 
 
 def paired_delta(gold_recs, dlg_recs, key, n_boot=2000, seed=0):
-    """RQ3: acc(gold) - acc(dialogue) on (pair, judge) items present in both, paired cluster bootstrap."""
-    g = {(r["id"], r["model"]["name"]): r for r in gold_recs if r["judge"].get(key) is not None}
-    d = {(r["id"], r["model"]["name"]): r for r in dlg_recs if r["judge"].get(key) is not None}
+    """RQ3: acc(gold) - acc(dialogue) on (pair, judge, order) items present in both, paired cluster bootstrap."""
+    g = {_match_key(r): r for r in gold_recs if r["judge"].get(key) is not None}
+    d = {_match_key(r): r for r in dlg_recs if r["judge"].get(key) is not None}
     common = sorted(set(g) & set(d))
     if not common:
         return None
